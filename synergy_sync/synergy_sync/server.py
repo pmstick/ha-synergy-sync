@@ -1,7 +1,7 @@
 """Ingress web panel + sync job for the Synergy Sync add-on.
 
 The panel shows sync status and a Sync button. While a sync waits for login it
-embeds noVNC, which talks to x11vnc (on the Xvfb display Chromium runs on) via
+embeds noVNC, which talks to x11vnc (on the Xvfb display the browser runs on) via
 the /websockify bridge below — so everything rides HA Ingress and its auth.
 """
 

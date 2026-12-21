@@ -9,7 +9,7 @@ here is adapted from it under the Elastic License 2.0 (see [NOTICE.md](NOTICE.md
 
 ## How it works
 Synergy's login needs MFA and reCAPTCHA, so it can't be fully automatic. The add-on runs a real
-Chromium window on a virtual display and shows it in the **Synergy Sync** sidebar panel:
+browser window (WebKitGTK) on a virtual display and shows it in the **Synergy Sync** sidebar panel:
 
 1. Open the panel → **Sync now**.
 2. Log in to My Synergy in the embedded browser (works on your phone too). If the saved session
@@ -34,7 +34,7 @@ GitHub's container registry, so HA only downloads it; nothing is built on the HA
 Supported architectures: amd64 (x86 VMs) and aarch64.
 
 ### 1. Check the VM has enough memory
-Chromium needs a few hundred MB while a sync runs. On Unraid: **VMs** → click the HA VM →
+The browser needs a few hundred MB while a sync runs. On Unraid: **VMs** → click the HA VM →
 **Edit** and make sure it has **at least 4 GB RAM** (the VM must be shut down to change it).
 
 ### 2. Add this repository to HA
@@ -135,7 +135,7 @@ actions:
 ## Development
 ```bash
 cd synergy_sync
-uv run --with pytest --with aiohttp --with playwright python -m pytest tests
+uv run --with pytest --with aiohttp python -m pytest tests
 ```
 
 Pushing to `main` with a changed `synergy_sync/` runs the tests and publishes

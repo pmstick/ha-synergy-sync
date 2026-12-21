@@ -3,19 +3,16 @@ FROM ${BUILD_FROM}
 
 ENV PYTHONUNBUFFERED=1 \
     DISPLAY=:99 \
-    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     NOVNC_DIR=/usr/share/novnc
 
 # Virtual display + VNC server + noVNC web client (served by the panel)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv xvfb x11vnc novnc fonts-liberation \
+    && apt-get install -y --no-install-recommends python3 python3-venv python3-gi gir1.2-webkit2-4.1 xvfb x11vnc novnc fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt /tmp/requirements.txt
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt \
-    && /opt/venv/bin/playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv --system-site-packages /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.txt
 
 COPY synergy_sync /app/synergy_sync
 COPY run.sh /run.sh

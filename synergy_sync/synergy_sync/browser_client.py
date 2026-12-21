@@ -1,29 +1,34 @@
 # MODIFIED from sniereffo/synergy-battery-analyser (src/browser_client.py), Elastic License 2.0.
-# Persistent profile + virtual-display options added. See NOTICE.md and LICENSE.
+# Persistent profile option added. See NOTICE.md and LICENSE.
 
 """Browser-assisted Synergy portal client.
 
-Adapted from synergy-battery-analyser's src/browser_client.py. The portal logs
-in behind Salesforce MFA + reCAPTCHA, so a real (headed) Chromium runs on the
-add-on's virtual display, which the user sees and drives through noVNC in the
-HA panel. Once logged in we harvest `aura.token` / `aura.context` from the
-page's own traffic and issue `MyAccount_ChartData` calls via the same context.
+Adapted from synergy-battery-analyser's src/browser_client.py. Synergy's login
+runs an invisible reCAPTCHA score check that automation-driven browsers fail,
+so the user logs in themselves in a WebKitGTK web view (see webview_host.py),
+which runs in a helper process on the add-on's virtual display and is driven
+through noVNC in the HA panel. Once the portal app is running there, data
+calls (`MyAccount_ChartData` etc.) are made from inside that logged-in page.
 
 Unlike the analyser, the browser profile is persistent (under /data) so cookies
 and any "remember this device" state survive between syncs.
 """
 
 import asyncio
+import json
+import logging
+import sys
+from collections import deque
 from datetime import date, timedelta
-from urllib.parse import parse_qs
-
-from playwright.async_api import async_playwright
 
 from .aura import build_apex_action, build_chartdata_input, build_ip_action, build_message, parse_ip_result
 from .chartdata import column_summary, parse_halfhourly_response
 
-PORTAL_URL = "https://my.synergy.net.au/s/"
-AURA_PATH = "/s/sfsites/aura"
+log = logging.getLogger(__name__)
+
+START_TIMEOUT = 60.0      # seconds for the login window to appear
+REQUEST_TIMEOUT = 180.0   # seconds for one data call
+MAX_LINE = 256 * 1024 * 1024  # a year-long data reply is a few MB; allow plenty
 
 
 class NotLoggedIn(RuntimeError):
@@ -31,65 +36,86 @@ class NotLoggedIn(RuntimeError):
 
 
 class SynergyBrowserClient:
-    def __init__(self, profile_dir: str, window_size: tuple[int, int] = (1280, 800)):
+    def __init__(self, profile_dir: str):
         self._profile_dir = profile_dir
-        self._window_size = window_size
-        self._pw = None
-        self._context = None
-        self._page = None
-        # Harvested from live traffic once the user is logged in.
-        self._aura_context: str | None = None
-        self._aura_token: str | None = None
-        self._page_uri: str = "/s/"
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=20)
+        self._pending: dict[int, asyncio.Future] = {}
+        self._ready = asyncio.Event()
+        self._logged_in = False
         self._request_id = 1000
         # Column name -> row count across all fetched rows (diagnostics).
         self.columns_seen: dict[str, int] = {}
 
     async def start(self):
-        """Launch the browser (headed, on $DISPLAY) and begin capturing Aura credentials."""
-        width, height = self._window_size
-        self._pw = await async_playwright().start()
-        self._context = await self._pw.chromium.launch_persistent_context(
-            self._profile_dir,
-            headless=False,
-            no_viewport=True,
-            args=[
-                "--window-position=0,0",
-                f"--window-size={width},{height}",
-                "--start-maximized",
-                "--disable-dev-shm-usage",
-                "--test-type",  # hides the "--no-sandbox is unsupported" infobar (container runs as root)
-            ],
-        )
-        self._context.on("request", self._on_request)
-        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        await self._page.goto(PORTAL_URL)
+        """Open the login window (helper process) on Synergy's portal."""
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "synergy_sync.webview_host", self._profile_dir,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, limit=MAX_LINE,
+            )
+            self._reader = asyncio.create_task(self._read_events())
+            self._stderr_task = asyncio.create_task(self._read_stderr())
+            await asyncio.wait(
+                [asyncio.create_task(self._ready.wait()), self._reader],
+                timeout=START_TIMEOUT, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not self._ready.is_set():
+                await asyncio.sleep(0.2)  # let stderr catch up for the message
+                detail = self._stderr_tail[-1] if self._stderr_tail else "no details"
+                raise RuntimeError(f"the login window didn't start ({detail})")
+        except BaseException:
+            await self.close()
+            raise
 
-    def _on_request(self, request):
-        """Sniff Aura POSTs to harvest the authenticated session token + context.
+    async def _read_events(self):
+        """Dispatch the helper's messages until it exits."""
+        try:
+            async for raw in self._proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                self._handle(msg)
+        finally:
+            self._logged_in = False
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(NotLoggedIn("The Synergy login window closed; log in again"))
+            self._pending.clear()
 
-        Only accept traffic from the community app (`siteforce:communityApp`);
-        the login page (`siteforce:loginApp2`) carries a token but no data session.
-        """
-        if request.method != "POST" or AURA_PATH not in request.url:
-            return
-        data = request.post_data
-        if not data:
-            return
-        form = parse_qs(data)
-        if "aura.token" not in form or "aura.context" not in form:
-            return
-        context = form["aura.context"][0]
-        if "siteforce:communityApp" not in context:
-            return
-        self._aura_token = form["aura.token"][0]
-        self._aura_context = context
-        if "aura.pageURI" in form:
-            self._page_uri = form["aura.pageURI"][0]
+    def _handle(self, msg: dict):
+        event = msg.get("event")
+        if event == "ready":
+            self._ready.set()
+        elif event == "logged_in":
+            self._logged_in = True
+        elif event == "captcha":
+            if not msg.get("passed"):
+                log.warning("Synergy's login check failed (score %s)", msg.get("score"))
+        elif "id" in msg:
+            fut = self._pending.pop(msg["id"], None)
+            if fut is not None and not fut.done():
+                fut.set_result((msg.get("status"), msg.get("text") or ""))
+
+    async def _read_stderr(self):
+        async for raw in self._proc.stderr:
+            line = raw.decode(errors="replace").rstrip()
+            if line:
+                self._stderr_tail.append(line[:300])
+                log.debug("login window: %s", line)
+
+    def _send(self, obj: dict):
+        if self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
+            raise NotLoggedIn("The Synergy login window isn't open; log in again")
+        self._proc.stdin.write((json.dumps(obj) + "\n").encode())
 
     @property
     def logged_in(self) -> bool:
-        return self._aura_token is not None and self._aura_context is not None
+        return self._logged_in
 
     async def wait_until_logged_in(self, timeout: float = 1800.0, poll: float = 1.0):
         waited = 0.0
@@ -105,20 +131,18 @@ class SynergyBrowserClient:
         return self._request_id
 
     async def _post_action(self, action: dict) -> dict:
-        form = {
-            "message": build_message([action]),
-            "aura.context": self._aura_context,
-            "aura.token": self._aura_token,
-            "aura.pageURI": self._page_uri,
-        }
-        resp = await self._context.request.post(
-            f"https://my.synergy.net.au{AURA_PATH}?r={self._next_id()}&aura.ApexAction.execute=1",
-            form=form,
-            headers={"Origin": "https://my.synergy.net.au"},
-        )
-        if not resp.ok:
-            raise RuntimeError(f"Aura call failed: HTTP {resp.status}")
-        return parse_ip_result(await resp.json())
+        """POST a single Aura action from inside the logged-in page."""
+        request_id = self._next_id()
+        fut = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = fut
+        try:
+            self._send({"op": "post", "id": request_id, "message": build_message([action])})
+            status, text = await asyncio.wait_for(fut, REQUEST_TIMEOUT)
+        finally:
+            self._pending.pop(request_id, None)
+        if not isinstance(status, int) or not 200 <= status < 300:
+            raise RuntimeError(f"Aura call failed: HTTP {status} {text[:200]}")
+        return parse_ip_result(json.loads(text))
 
     async def _call_ip(self, ip_method: str, ip_input: dict) -> dict:
         if not self.logged_in:
@@ -189,8 +213,21 @@ class SynergyBrowserClient:
         return intervals
 
     async def close(self):
-        if self._context:
-            await self._context.close()
-        if self._pw:
-            await self._pw.stop()
-        self._context = self._pw = self._page = None
+        proc, self._proc = self._proc, None
+        self._logged_in = False
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.stdin.write(b'{"op": "close"}\n')
+                await proc.stdin.drain()
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), 5)
+            except Exception:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except ProcessLookupError:
+                    pass
+        for task in (self._reader, self._stderr_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._reader = self._stderr_task = None
